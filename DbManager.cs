@@ -162,6 +162,27 @@ public class DbManager : IDisposable
     }
 
     /// <summary>
+    /// Выполняет обязательный для операции raw SQL-запрос с отменой и не подменяет потерю соединения пустым результатом.
+    /// </summary>
+    public async Task<IEnumerable<T>> QueryRequiredAsync<T>(
+        string sql,
+        object? parameters = null,
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            return await RunCoreAsync(c => c.QueryAsync<T>(
+                new CommandDefinition(sql, parameters, commandType: CommandType.Text, cancellationToken: cancellationToken)));
+        }
+        catch (SqlException ex)
+        {
+            if (!IsConnectivityError(ex))
+                _errorHandler?.HandleSqlError(ex, _connectionString, sql, ExtractParams(parameters));
+            throw;
+        }
+    }
+
+    /// <summary>
     /// Выполняет хранимую процедуру и возвращает скалярное значение.
     /// </summary>
     public async Task<T?> ExecuteScalarAsync<T>(string storedProcName, object? parameters = null, CommandType commandType = CommandType.StoredProcedure)
@@ -202,11 +223,15 @@ public class DbManager : IDisposable
     /// <summary>
     /// Выполняет команду (INSERT, UPDATE, DELETE) или хранимую процедуру.
     /// </summary>
-    public async Task<int> ExecuteAsync(string storedProcName, object? parameters = null, CommandType commandType = CommandType.StoredProcedure)
+    public async Task<int> ExecuteAsync(
+        string storedProcName,
+        object? parameters = null,
+        CommandType commandType = CommandType.StoredProcedure,
+        int? commandTimeout = null)
     {
         try
         {
-            return await RunCoreAsync(c => c.ExecuteAsync(storedProcName, parameters, commandType: commandType));
+            return await RunCoreAsync(c => c.ExecuteAsync(storedProcName, parameters, commandType: commandType, commandTimeout: commandTimeout));
         }
         catch (SqlException ex)
         {
