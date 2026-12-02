@@ -1,8 +1,10 @@
 using System.Data;
 using System.Data.Common;
 using System.Reflection;
+using System.Security.Principal;
 using Dapper;
 using Microsoft.Data.SqlClient;
+using Microsoft.Win32.SafeHandles;
 
 namespace Clayzor.Lib.DALC;
 
@@ -17,7 +19,30 @@ public class DbManager : IDisposable
     private readonly string _connectionString;
     private readonly ISqlErrorHandler? _errorHandler;
     private readonly Func<DbConnection> _connectionFactory;
+    private readonly IImpersonationExecutor _impersonationExecutor;
+    private readonly Func<Task<WindowsIdentity?>>? _asyncImpersonationIdentityResolver;
     private DbConnection? _connection;
+
+    internal interface IImpersonationExecutor
+    {
+        Task<T> RunAsync<T>(SafeAccessTokenHandle token, Func<Task<T>> action);
+    }
+
+    private sealed class WindowsImpersonationExecutor : IImpersonationExecutor
+    {
+        public Task<T> RunAsync<T>(SafeAccessTokenHandle token, Func<Task<T>> action) =>
+            WindowsIdentity.RunImpersonatedAsync(token, action);
+    }
+
+    private static Func<WindowsIdentity?>? _impersonationIdentityResolver;
+
+    /// <summary>
+    /// Устанавливает общий resolver Windows identity для приложения. Вызывается при создании каждого DbManager,
+    /// поэтому identity не кешируется между пользователями. Передайте <c>null</c>, чтобы отключить impersonation.
+    /// </summary>
+    /// <param name="resolver">Функция получения Windows identity текущего пользователя.</param>
+    public static void ConfigureWindowsImpersonation(Func<WindowsIdentity?>? resolver) =>
+        _impersonationIdentityResolver = resolver;
 
     /// <summary>
     /// Сериализует доступ к единственному соединению скоупа. В Blazor Server скоуп живёт
@@ -33,8 +58,13 @@ public class DbManager : IDisposable
     /// </summary>
     /// <param name="connectionString">Строка подключения к SQL Server.</param>
     /// <param name="errorHandler">Обработчик ошибок SQL (опционально).</param>
-    public DbManager(string connectionString, ISqlErrorHandler? errorHandler = null)
-        : this(connectionString, errorHandler, () => new SqlConnection(connectionString))
+    /// <param name="impersonationIdentity">Пользователь Windows, от имени которого выполняются SQL-операции (опционально).</param>
+    /// <param name="impersonationIdentityResolver">Асинхронный источник identity текущего HTTP-запроса или Blazor circuit.</param>
+    public DbManager(string connectionString, ISqlErrorHandler? errorHandler = null,
+        WindowsIdentity? impersonationIdentity = null,
+        Func<Task<WindowsIdentity?>>? impersonationIdentityResolver = null)
+        : this(connectionString, errorHandler, () => new SqlConnection(connectionString), impersonationIdentity,
+            impersonationIdentityResolver)
     {
     }
 
@@ -42,17 +72,34 @@ public class DbManager : IDisposable
     /// Создаёт экземпляр с injectable connection factory (CTFR3.3 test seam).
     /// </summary>
     internal DbManager(string connectionString, ISqlErrorHandler? errorHandler,
-        Func<DbConnection> connectionFactory)
+        Func<DbConnection> connectionFactory, WindowsIdentity? impersonationIdentity = null,
+        Func<Task<WindowsIdentity?>>? impersonationIdentityResolver = null,
+        IImpersonationExecutor? impersonationExecutor = null)
     {
         _connectionString = connectionString ?? throw new ArgumentNullException(nameof(connectionString));
         _errorHandler = errorHandler;
         _connectionFactory = connectionFactory ?? throw new ArgumentNullException(nameof(connectionFactory));
+        ImpersonationIdentity = impersonationIdentity ?? _impersonationIdentityResolver?.Invoke();
+        _asyncImpersonationIdentityResolver = impersonationIdentityResolver;
+        _impersonationExecutor = impersonationExecutor ?? new WindowsImpersonationExecutor();
     }
+
+    /// <summary>Пользователь Windows, от имени которого выполняются SQL-операции, или <c>null</c> для идентичности процесса.</summary>
+    public WindowsIdentity? ImpersonationIdentity { get; }
 
     /// <summary>
     /// Строка подключения к SQL Server.
     /// </summary>
     public string ConnectionString => _connectionString;
+
+    /// <summary>
+    /// Создаёт независимое подключение с тем же Windows identity и асинхронным resolver.
+    /// Предназначено для параллельных операций, которым нельзя использовать общее соединение скоупа.
+    /// </summary>
+    /// <param name="connectionString">Другая строка подключения или <c>null</c> для текущей.</param>
+    /// <param name="errorHandler">Отдельный обработчик ошибок или <c>null</c> без обработчика.</param>
+    public DbManager CreateIndependent(string? connectionString = null, ISqlErrorHandler? errorHandler = null) =>
+        new(connectionString ?? _connectionString, errorHandler, ImpersonationIdentity, _asyncImpersonationIdentityResolver);
 
     /// <summary>
     /// Ленивое подключение к SQL Server. Открывается при первом обращении, повторно используется в рамках скоупа.
@@ -109,12 +156,19 @@ public class DbManager : IDisposable
 
     /// <summary>
     /// Выполняет action под _gate. Gate released в finally до возврата (CTFR3.5).
+    /// При наличии Windows identity соединение и операция выполняются через RunImpersonatedAsync.
+    /// Асинхронный resolver вызывается перед операцией, когда AuthenticationStateProvider circuit уже доступен.
     /// </summary>
     private async Task<T> RunUnderGateAsync<T>(Func<DbConnection, Task<T>> action)
     {
         await _gate.WaitAsync();
         try
         {
+            var identity = ImpersonationIdentity;
+            if (identity is null && _asyncImpersonationIdentityResolver is not null)
+                identity = await _asyncImpersonationIdentityResolver();
+            if (identity is not null)
+                return await _impersonationExecutor.RunAsync(identity.AccessToken, () => action(GetDbConnection()));
             return await action(GetDbConnection());
         }
         finally
