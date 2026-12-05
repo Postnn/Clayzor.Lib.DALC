@@ -21,17 +21,17 @@
 - **MARS выключен намеренно.** Доступ к единственному `SqlConnection` сериализован `SemaphoreSlim`-шлюзом (`RunAsync<T>`). Внешний код, работающий с `db.Connection` напрямую (минуя `RunAsync`), — запрещён
 - **`ISqlErrorHandler` не имеет права обращаться в БД** — `catch(SqlException)` снаружи `RunAsync`, чтобы `HandleSqlError` не выполнялся под шлюзом
 - **Скалярный результат пишущих команд**: использовать `ExecuteWriteScalarAsync<T>` — метод всегда выбрасывает `SqlException`, включая connectivity. Не использовать read-метод `ExecuteScalarAsync<T>` для INSERT с возвратом ID: при потере соединения он возвращает `default`.
-- **Контракт ошибок (CTFR3/3.5):** `RunCoreAsync` ловит connectivity `SqlException` ПОСЛЕ `RunUnderGateAsync` (gate уже released). `ISqlErrorHandler` вызывается вне семафора ровно 1 раз (label `"RunAsync"`, пустые params). `ExecuteAsync` (write) всегда бросает `SqlException` — возвращённый 0 это валидный результат SQL, не сигнал ошибки. `ExecuteScalarAsync`/`QueryAsync`/`QueryStoredProcAsync` (read) возвращают default/пусто для connectivity. `DynamicSql.Query*` (read) возвращают default/пусто для connectivity. `OperationCanceledException` не перехватывается нигде.
+- **Контракт ошибок (CTFR3/3.5):** `RunCoreAsync` ловит connectivity `SqlException` ПОСЛЕ `RunUnderGateAsync` (gate уже released). `ISqlErrorHandler` вызывается вне семафора ровно 1 раз (label `"RunAsync"`, пустые params). Для SQL batch использовать перегрузку `RunAsync(sql, parameters, action)`: она передаёт в обработчик любую `SqlException`, включая non-connectivity, с полным SQL и параметрами. `ExecuteAsync` (write) всегда бросает `SqlException` — возвращённый 0 это валидный результат SQL, не сигнал ошибки. `ExecuteScalarAsync`/`QueryAsync`/`QueryStoredProcAsync` (read) возвращают default/пусто для connectivity. `DynamicSql.Query*` (read) возвращают default/пусто для connectivity. `OperationCanceledException` не перехватывается нигде.
 - **Testability seam (CTFR3.3/3.4):** `DbManager` имеет internal constructor с `Func<DbConnection>` — позволяет tests подменять создание подключения. Public API: `Connection -> SqlConnection`, `RunAsync<T> -> Func<SqlConnection,...>`. Internal execution core: `RunCoreAsync<T>(Func<DbConnection,...>)` — единый gate/error path. `RunDbAsync<T>` — internal test seam на `DbConnection`. Default production path: `() => new SqlConnection(connectionString)`.
 - Column names in SQL are **Russian**: `КодМедицинскогоАнализа`, `НазваниеАнализа`, etc.
 - Entity properties map to Russian columns via `[Column(MedA.Имя)]` referencing constants from `ColumnNames.cs` — каждое имя колонки определено ровно один раз
 - Every entity class must be registered in `DapperColumnMapper.Initialize()`
 - `@using System.Data` required in `_Imports.razor` when using `CommandType.Text`
-- **Любая операция с базой данных обязана сопровождаться индикатором загрузки:**
-  оверлей `.clay-busy` через `RunBusyAsync` (как в `ClayGrid.ExportMenu.cs`).
-  После установки флага загрузки и вызова `StateHasChanged()` — `await Task.Delay(100)` для гарантированного
-  рендера индикатора до начала операции. `Task.Yield()` не всегда успевает отдать рендер,
-  особенно при вызове из дочернего компонента.
+- **Любая операция с базой данных обязана сопровождаться индикатором загрузки.**
+  Внутри `ClayEntityForm` использовать общий `Loading` и каскадный `ClayFormBusyScope`: один прозрачный
+  overlay после 120 мс непрерывной операции. Вне формы `ClayGrid`/`ClayTreeView` сохраняют локальный
+  `.clay-busy` через `RunBusyAsync`; синхронная работа начинается после `Task.Yield()` либо установленного
+  в контроле ожидания рендера.
 
 ### SQL Server 2008 R2 pagination
 - **Запрещено** использовать `OFFSET/FETCH` (требует SQL Server 2012+). Вместо этого — `ROW_NUMBER()`:

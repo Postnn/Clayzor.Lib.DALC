@@ -118,6 +118,10 @@ public class DbManager : IDisposable
     public Task<T> RunAsync<T>(Func<SqlConnection, Task<T>> action)
         => RunCoreAsync<T>(dbConn => action((SqlConnection)dbConn));
 
+    /// <summary>Выполняет SQL batch под шлюзом и передаёт любую SQL-ошибку с текстом и параметрами в обработчик.</summary>
+    public Task<T> RunAsync<T>(string sql, object? parameters, Func<SqlConnection, Task<T>> action)
+        => RunCoreAsync<T>(dbConn => action((SqlConnection)dbConn), sql, ExtractParams(parameters));
+
     /// <summary>
     /// Ленивое получение соединения через factory (CTFR3.3/3.4).
     /// </summary>
@@ -136,20 +140,26 @@ public class DbManager : IDisposable
     internal Task<T> RunDbAsync<T>(Func<DbConnection, Task<T>> action)
         => RunCoreAsync<T>(action);
 
+    internal Task<T> RunDbAsync<T>(string sql, object? parameters, Func<DbConnection, Task<T>> action)
+        => RunCoreAsync(action, sql, ExtractParams(parameters));
+
     /// <summary>
     /// Единый execution core: gate + error routing (CTFR3.5).
-    /// Connectivity handler вызывается ПОСЛЕ освобождения _gate.
+    /// Обработчик вызывается ПОСЛЕ освобождения _gate; SQL batch передаёт контекст для любой SQL-ошибки.
     /// </summary>
-    private async Task<T> RunCoreAsync<T>(Func<DbConnection, Task<T>> action)
+    private async Task<T> RunCoreAsync<T>(
+        Func<DbConnection, Task<T>> action,
+        string? commandText = null,
+        IReadOnlyList<(string Name, object? Value)>? parameters = null)
     {
         try
         {
             return await RunUnderGateAsync(action);
         }
-        catch (SqlException ex) when (IsConnectivityError(ex))
+        catch (SqlException ex) when (IsConnectivityError(ex) || commandText is not null)
         {
             // gate УЖЕ released (finally в RunUnderGateAsync) — handler вне семафора
-            _errorHandler?.HandleSqlError(ex, _connectionString, "RunAsync", []);
+            _errorHandler?.HandleSqlError(ex, _connectionString, commandText ?? "RunAsync", parameters ?? []);
             throw;
         }
     }
