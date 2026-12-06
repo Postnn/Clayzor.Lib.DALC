@@ -21,6 +21,8 @@ public class DbManager : IDisposable
     private readonly Func<DbConnection> _connectionFactory;
     private readonly IImpersonationExecutor _impersonationExecutor;
     private readonly Func<Task<WindowsIdentity?>>? _asyncImpersonationIdentityResolver;
+    private readonly string? _resourceDataSource;
+    private readonly string? _documentDataSource;
     private DbConnection? _connection;
 
     internal interface IImpersonationExecutor
@@ -60,11 +62,14 @@ public class DbManager : IDisposable
     /// <param name="errorHandler">Обработчик ошибок SQL (опционально).</param>
     /// <param name="impersonationIdentity">Пользователь Windows, от имени которого выполняются SQL-операции (опционально).</param>
     /// <param name="impersonationIdentityResolver">Асинхронный источник identity текущего HTTP-запроса или Blazor circuit.</param>
+    /// <param name="resourceDataSource">Data Source строки DS_resource для распределённых запросов.</param>
+    /// <param name="documentDataSource">Data Source строки DS_doc для распределённых запросов.</param>
     public DbManager(string connectionString, ISqlErrorHandler? errorHandler = null,
         WindowsIdentity? impersonationIdentity = null,
-        Func<Task<WindowsIdentity?>>? impersonationIdentityResolver = null)
+        Func<Task<WindowsIdentity?>>? impersonationIdentityResolver = null,
+        string? resourceDataSource = null, string? documentDataSource = null)
         : this(connectionString, errorHandler, () => new SqlConnection(connectionString), impersonationIdentity,
-            impersonationIdentityResolver)
+            impersonationIdentityResolver, resourceDataSource: resourceDataSource, documentDataSource: documentDataSource)
     {
     }
 
@@ -74,7 +79,8 @@ public class DbManager : IDisposable
     internal DbManager(string connectionString, ISqlErrorHandler? errorHandler,
         Func<DbConnection> connectionFactory, WindowsIdentity? impersonationIdentity = null,
         Func<Task<WindowsIdentity?>>? impersonationIdentityResolver = null,
-        IImpersonationExecutor? impersonationExecutor = null)
+        IImpersonationExecutor? impersonationExecutor = null,
+        string? resourceDataSource = null, string? documentDataSource = null)
     {
         _connectionString = connectionString ?? throw new ArgumentNullException(nameof(connectionString));
         _errorHandler = errorHandler;
@@ -82,6 +88,8 @@ public class DbManager : IDisposable
         ImpersonationIdentity = impersonationIdentity ?? _impersonationIdentityResolver?.Invoke();
         _asyncImpersonationIdentityResolver = impersonationIdentityResolver;
         _impersonationExecutor = impersonationExecutor ?? new WindowsImpersonationExecutor();
+        _resourceDataSource = resourceDataSource;
+        _documentDataSource = documentDataSource;
     }
 
     /// <summary>Пользователь Windows, от имени которого выполняются SQL-операции, или <c>null</c> для идентичности процесса.</summary>
@@ -92,6 +100,27 @@ public class DbManager : IDisposable
     /// </summary>
     public string ConnectionString => _connectionString;
 
+    /// <summary>Подставляет настроенные связанные серверы в шаблоны {0}.Справочники и {1}.Документы.</summary>
+    /// <param name="sql">SQL-шаблон из SQLQueries.</param>
+    /// <returns>SQL с четырёхкомпонентными именами либо локальными именами, если отдельный сервер не задан.</returns>
+    public string FormatDistributedQuery(string sql)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(sql);
+        return sql
+            .Replace("{0}.", LinkedServerPrefix(_resourceDataSource), StringComparison.Ordinal)
+            .Replace("{1}.", LinkedServerPrefix(_documentDataSource), StringComparison.Ordinal);
+    }
+
+    private static string LinkedServerPrefix(string? dataSource)
+    {
+        if (string.IsNullOrWhiteSpace(dataSource))
+            return string.Empty;
+        var name = dataSource.Trim();
+        if (name.Length > 1 && name[0] == '[' && name[^1] == ']')
+            name = name[1..^1];
+        return $"[{name.Replace("]", "]]")}].";
+    }
+
     /// <summary>
     /// Создаёт независимое подключение с тем же Windows identity и асинхронным resolver.
     /// Предназначено для параллельных операций, которым нельзя использовать общее соединение скоупа.
@@ -99,7 +128,8 @@ public class DbManager : IDisposable
     /// <param name="connectionString">Другая строка подключения или <c>null</c> для текущей.</param>
     /// <param name="errorHandler">Отдельный обработчик ошибок или <c>null</c> без обработчика.</param>
     public DbManager CreateIndependent(string? connectionString = null, ISqlErrorHandler? errorHandler = null) =>
-        new(connectionString ?? _connectionString, errorHandler, ImpersonationIdentity, _asyncImpersonationIdentityResolver);
+        new(connectionString ?? _connectionString, errorHandler, ImpersonationIdentity, _asyncImpersonationIdentityResolver,
+            _resourceDataSource, _documentDataSource);
 
     /// <summary>
     /// Ленивое подключение к SQL Server. Открывается при первом обращении, повторно используется в рамках скоупа.
