@@ -258,15 +258,26 @@ public class DbManager : IDisposable
     /// <summary>
     /// Выполняет обязательный для операции raw SQL-запрос с отменой и не подменяет потерю соединения пустым результатом.
     /// </summary>
-    public async Task<IEnumerable<T>> QueryRequiredAsync<T>(
+    public Task<IEnumerable<T>> QueryRequiredAsync<T>(
         string sql,
         object? parameters = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        QueryRequiredCoreAsync<T>(sql, parameters, CommandType.Text, cancellationToken);
+
+    /// <summary>Читает данные процедурой, не подменяя сетевой отказ пустым набором.</summary>
+    public Task<IEnumerable<T>> QueryRequiredStoredProcAsync<T>(
+        string procedure,
+        object? parameters = null,
+        CancellationToken cancellationToken = default) =>
+        QueryRequiredCoreAsync<T>(procedure, parameters, CommandType.StoredProcedure, cancellationToken);
+
+    private async Task<IEnumerable<T>> QueryRequiredCoreAsync<T>(
+        string sql, object? parameters, CommandType commandType, CancellationToken cancellationToken)
     {
         try
         {
             return await RunCoreAsync(c => c.QueryAsync<T>(
-                new CommandDefinition(sql, parameters, commandType: CommandType.Text, cancellationToken: cancellationToken)));
+                new CommandDefinition(sql, parameters, commandType: commandType, cancellationToken: cancellationToken)));
         }
         catch (SqlException ex)
         {
