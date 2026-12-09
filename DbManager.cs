@@ -1,3 +1,4 @@
+using System.Collections;
 using System.Data;
 using System.Data.Common;
 using System.Reflection;
@@ -150,7 +151,7 @@ public class DbManager : IDisposable
 
     /// <summary>Выполняет SQL batch под шлюзом и передаёт любую SQL-ошибку с текстом и параметрами в обработчик.</summary>
     public Task<T> RunAsync<T>(string sql, object? parameters, Func<SqlConnection, Task<T>> action)
-        => RunCoreAsync<T>(dbConn => action((SqlConnection)dbConn), sql, ExtractParams(parameters));
+        => RunCoreAsync<T>(dbConn => action((SqlConnection)dbConn), sql, parameters);
 
     /// <summary>
     /// Ленивое получение соединения через factory (CTFR3.3/3.4).
@@ -171,7 +172,7 @@ public class DbManager : IDisposable
         => RunCoreAsync<T>(action);
 
     internal Task<T> RunDbAsync<T>(string sql, object? parameters, Func<DbConnection, Task<T>> action)
-        => RunCoreAsync(action, sql, ExtractParams(parameters));
+        => RunCoreAsync(action, sql, parameters);
 
     /// <summary>
     /// Единый execution core: gate + error routing (CTFR3.5).
@@ -180,16 +181,21 @@ public class DbManager : IDisposable
     private async Task<T> RunCoreAsync<T>(
         Func<DbConnection, Task<T>> action,
         string? commandText = null,
-        IReadOnlyList<(string Name, object? Value)>? parameters = null)
+        object? parameters = null)
     {
         try
         {
             return await RunUnderGateAsync(action);
         }
-        catch (SqlException ex) when (IsConnectivityError(ex) || commandText is not null)
+        catch (Exception failure)
         {
-            // gate УЖЕ released (finally в RunUnderGateAsync) — handler вне семафора
-            _errorHandler?.HandleSqlError(ex, _connectionString, commandText ?? "RunAsync", parameters ?? []);
+            // Gate is already released. A failing enlisted statement takes precedence over
+            // the enclosing batch's label and parameters, even for a domain rejection wrapper.
+            if (DbEnlistedDiagnostics.Take(failure) is { } captured)
+                _errorHandler?.HandleSqlError(captured.Error, _connectionString, captured.Command.Text,
+                    ExtractParams(captured.Command.Parameters));
+            else if (failure is SqlException sql && (IsConnectivityError(sql) || commandText is not null))
+                _errorHandler?.HandleSqlError(sql, _connectionString, commandText ?? "RunAsync", ExtractParams(parameters));
             throw;
         }
     }
@@ -224,15 +230,12 @@ public class DbManager : IDisposable
     {
         try
         {
-            return await RunCoreAsync(c => c.QueryAsync<T>(storedProcName, parameters, commandType: CommandType.StoredProcedure, commandTimeout: commandTimeout));
+            return await RunCoreAsync(c => c.QueryAsync<T>(storedProcName, parameters, commandType: CommandType.StoredProcedure, commandTimeout: commandTimeout),
+                storedProcName, parameters);
         }
-        catch (SqlException ex)
+        catch (SqlException ex) when (IsConnectivityError(ex))
         {
-            if (!IsConnectivityError(ex))
-                _errorHandler?.HandleSqlError(ex, _connectionString, storedProcName, ExtractParams(parameters));
-            if (IsConnectivityError(ex))
-                return [];
-            throw;
+            return [];
         }
     }
 
@@ -243,15 +246,12 @@ public class DbManager : IDisposable
     {
         try
         {
-            return await RunCoreAsync(c => c.QueryAsync<T>(sql, parameters, commandTimeout: commandTimeout));
+            return await RunCoreAsync(c => c.QueryAsync<T>(sql, parameters, commandTimeout: commandTimeout),
+                sql, parameters);
         }
-        catch (SqlException ex)
+        catch (SqlException ex) when (IsConnectivityError(ex))
         {
-            if (!IsConnectivityError(ex))
-                _errorHandler?.HandleSqlError(ex, _connectionString, sql, ExtractParams(parameters));
-            if (IsConnectivityError(ex))
-                return [];
-            throw;
+            return [];
         }
     }
 
@@ -271,21 +271,11 @@ public class DbManager : IDisposable
         CancellationToken cancellationToken = default) =>
         QueryRequiredCoreAsync<T>(procedure, parameters, CommandType.StoredProcedure, cancellationToken);
 
-    private async Task<IEnumerable<T>> QueryRequiredCoreAsync<T>(
-        string sql, object? parameters, CommandType commandType, CancellationToken cancellationToken)
-    {
-        try
-        {
-            return await RunCoreAsync(c => c.QueryAsync<T>(
-                new CommandDefinition(sql, parameters, commandType: commandType, cancellationToken: cancellationToken)));
-        }
-        catch (SqlException ex)
-        {
-            if (!IsConnectivityError(ex))
-                _errorHandler?.HandleSqlError(ex, _connectionString, sql, ExtractParams(parameters));
-            throw;
-        }
-    }
+    private Task<IEnumerable<T>> QueryRequiredCoreAsync<T>(
+        string sql, object? parameters, CommandType commandType, CancellationToken cancellationToken) =>
+        RunCoreAsync(c => c.QueryAsync<T>(
+            new CommandDefinition(sql, parameters, commandType: commandType, cancellationToken: cancellationToken)),
+            sql, parameters);
 
     /// <summary>
     /// Выполняет хранимую процедуру и возвращает скалярное значение.
@@ -294,15 +284,12 @@ public class DbManager : IDisposable
     {
         try
         {
-            return await RunCoreAsync(c => c.ExecuteScalarAsync<T>(storedProcName, parameters, commandType: commandType));
+            return await RunCoreAsync(c => c.ExecuteScalarAsync<T>(storedProcName, parameters, commandType: commandType),
+                storedProcName, parameters);
         }
-        catch (SqlException ex)
+        catch (SqlException ex) when (IsConnectivityError(ex))
         {
-            if (!IsConnectivityError(ex))
-                _errorHandler?.HandleSqlError(ex, _connectionString, storedProcName, ExtractParams(parameters));
-            if (IsConnectivityError(ex))
-                return default;
-            throw;
+            return default;
         }
     }
 
@@ -311,41 +298,20 @@ public class DbManager : IDisposable
     /// В отличие от read-метода <see cref="ExecuteScalarAsync{T}"/>, любые SQL-ошибки,
     /// включая потерю соединения, выбрасываются вызывающему коду.
     /// </summary>
-    public async Task<T?> ExecuteWriteScalarAsync<T>(string sql, object? parameters = null)
-    {
-        try
-        {
-            return await RunCoreAsync(c => c.ExecuteScalarAsync<T>(sql, parameters, commandType: CommandType.Text));
-        }
-        catch (SqlException ex)
-        {
-            if (!IsConnectivityError(ex))
-                _errorHandler?.HandleSqlError(ex, _connectionString, sql, ExtractParams(parameters));
-            throw;
-        }
-    }
+    public Task<T?> ExecuteWriteScalarAsync<T>(string sql, object? parameters = null) =>
+        RunCoreAsync(c => c.ExecuteScalarAsync<T>(sql, parameters, commandType: CommandType.Text),
+            sql, parameters);
 
     /// <summary>
     /// Выполняет команду (INSERT, UPDATE, DELETE) или хранимую процедуру.
     /// </summary>
-    public async Task<int> ExecuteAsync(
+    public Task<int> ExecuteAsync(
         string storedProcName,
         object? parameters = null,
         CommandType commandType = CommandType.StoredProcedure,
-        int? commandTimeout = null)
-    {
-        try
-        {
-            return await RunCoreAsync(c => c.ExecuteAsync(storedProcName, parameters, commandType: commandType, commandTimeout: commandTimeout));
-        }
-        catch (SqlException ex)
-        {
-            // Для connectivity handler уже вызван в RunAsync. Вызываем только для не-connectivity.
-            if (!IsConnectivityError(ex))
-                _errorHandler?.HandleSqlError(ex, _connectionString, storedProcName, ExtractParams(parameters));
-            throw; // write всегда бросает — 0 affected rows неотличим от connectivity default
-        }
-    }
+        int? commandTimeout = null) =>
+        RunCoreAsync(c => c.ExecuteAsync(storedProcName, parameters, commandType: commandType, commandTimeout: commandTimeout),
+            storedProcName, parameters);
 
     /// <summary>
     /// Извлекает список параметров (имя, значение) из объекта параметров Dapper.
@@ -361,16 +327,42 @@ public class DbManager : IDisposable
             foreach (var name in dp.ParameterNames)
             {
                 var value = dp.Get<object?>(name);
-                list.Add((name, value));
+                list.Add((name, DiagnosticValue(value)));
             }
             return list;
         }
 
+        if (parameters is IEnumerable<KeyValuePair<string, object?>> named)
+            return named.Select(parameter => (parameter.Key, DiagnosticValue(parameter.Value))).ToList();
+
+        if (parameters is IEnumerable batch and not string and not byte[])
+        {
+            var result = new List<(string, object?)>();
+            var row = 0;
+            foreach (var item in batch)
+            {
+                foreach (var (name, value) in ExtractParams(item))
+                    result.Add(($"[{row}].{name}", value));
+                row++;
+            }
+            return result;
+        }
+
         return parameters.GetType()
             .GetProperties(BindingFlags.Public | BindingFlags.Instance)
-            .Select(p => (p.Name, p.GetValue(parameters)))
+            .Where(p => p.CanRead && p.GetIndexParameters().Length == 0)
+            .Select(p => (p.Name, DiagnosticValue(p.GetValue(parameters))))
             .ToList();
     }
+
+    private static object? DiagnosticValue(object? value) => value switch
+    {
+        DbString text => text.Value,
+        DBNull => null,
+        IList values when value is not byte[] => values.Cast<object?>()
+            .Select(item => item is DbString itemText ? itemText.Value : item is DBNull ? null : item).ToArray(),
+        _ => value
+    };
 
     /// <summary>
     /// Коды ошибок SQL Server, связанные с сетевыми проблемами и недоступностью сервера.
